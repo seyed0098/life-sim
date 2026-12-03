@@ -15,7 +15,10 @@
   button{border:0;border-radius:16px;padding:12px 16px;font-size:16px;background:#fff;color:#111}
   #openCam{width:90px;height:90px;font-size:44px;border-radius:24px}
   video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
-  video.mirror{transform:scaleX(-1)}
+  #view{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+  #filterBox{position:absolute;bottom:96px;right:8px;left:90px;background:#0009;border-radius:12px;padding:8px;font-size:12px}
+  #filterBox button{padding:8px 10px;font-size:13px;margin-top:6px}
+  #filterBox button:disabled{opacity:.4}
   #bar{position:absolute;bottom:12px;left:0;right:0;display:flex;justify-content:space-around;align-items:center}
   #shot{width:70px;height:70px;border-radius:50%;border:6px solid #bbb}
   #msg{position:absolute;top:44px;left:8px;right:8px;text-align:center;font-size:13px;text-shadow:0 0 4px #000}
@@ -31,7 +34,14 @@
   </div>
   <div id="camera" class="screen">
     <video id="video" autoplay playsinline muted></video>
+    <canvas id="view"></canvas>
     <p id="msg"></p>
+    <div id="filterBox">
+      <label><input type="checkbox" id="consent"> عکس خودم است یا صاحب آن اجازه داده</label><br>
+      <button id="pick" disabled>🎭 انتخاب چهره</button>
+      <button id="clear">حذف فیلتر</button>
+      <input type="file" id="file" accept="image/*" hidden>
+    </div>
     <a id="thumbLink" download="photo.jpg"><img id="thumb" alt="ذخیره عکس"></a>
     <div id="bar">
       <button id="back">خانه</button>
@@ -64,7 +74,6 @@ async function startCamera() {
     if (mine !== request) { s.getTracks().forEach(t => t.stop()); return; }
     stream = s;
     video.srcObject = s;
-    video.classList.toggle('mirror', facing === 'user');
     $('msg').textContent = facing === 'user' ? 'حالت سلفی' : 'دوربین اصلی';
   } catch (e) {
     if (mine === request) $('msg').textContent = 'دوربین باز نشد. صفحه باید https باشد و اجازه دوربین داده شود. (' + e.name + ')';
@@ -81,17 +90,143 @@ $('back').onclick = () => { stopCamera(); show('home'); };
 $('flip').onclick = () => { facing = facing === 'user' ? 'environment' : 'user'; startCamera(); };
 
 $('shot').onclick = () => {
-  if (!video.videoWidth) return;
-  const c = document.createElement('canvas');
-  c.width = video.videoWidth; c.height = video.videoHeight;
-  const g = c.getContext('2d');
-  if (facing === 'user') { g.translate(c.width, 0); g.scale(-1, 1); }
-  g.drawImage(video, 0, 0);
-  const url = c.toDataURL('image/jpeg', 0.92);
+  if (!video.videoWidth || !stream) return;
+  const url = view.toDataURL('image/jpeg', 0.92);
   $('thumb').src = url; $('thumb').style.display = 'block';
   $('thumbLink').href = url;
   $('msg').textContent = 'برای ذخیره، روی عکس کوچک بزن';
 };
+
+// ---------- فیلتر چهره ----------
+const VER = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+const view = $('view'), ctx = view.getContext('2d');
+const layer = document.createElement('canvas');
+const gl = layer.getContext('webgl');
+let liveFace = null, photoFace = null, source = null, indices = null, alpha = null, lastTime = -1, points = null, loading = null;
+
+function loadModels() {
+  if (!loading) loading = (async () => {
+    const m = await import(VER + '/vision_bundle.mjs');
+    const files = await m.FilesetResolver.forVisionTasks(VER + '/wasm');
+    const make = mode => m.FaceLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: MODEL }, runningMode: mode, numFaces: 1 });
+    photoFace = await make('IMAGE');
+    liveFace = await make('VIDEO');
+    const edges = m.FaceLandmarker.FACE_LANDMARKS_TESSELATION, tri = [];
+    for (let i = 0; i + 2 < edges.length; i += 3) {
+      const set = new Set(edges.slice(i, i + 3).flatMap(e => [e.start, e.end]));
+      if (set.size === 3) tri.push(...set);
+    }
+    indices = new Uint16Array(tri);
+    alpha = new Float32Array(478).fill(0.95);
+    m.FaceLandmarker.FACE_LANDMARKS_FACE_OVAL.forEach(e => { alpha[e.start] = 0; alpha[e.end] = 0; });
+  })().catch(e => { loading = null; throw e; });
+  return loading;
+}
+
+const buffers = {};
+function setupGL() {
+  const prog = gl.createProgram();
+  const add = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); gl.attachShader(prog, s); };
+  add(gl.VERTEX_SHADER, 'attribute vec2 p,t;attribute float a;varying vec2 v;varying float o;void main(){v=t;o=a;gl_Position=vec4(p.x*2.-1.,1.-p.y*2.,0,1);}');
+  add(gl.FRAGMENT_SHADER, 'precision mediump float;uniform sampler2D s;uniform vec3 g;varying vec2 v;varying float o;void main(){vec3 c=texture2D(s,v).rgb*g;gl_FragColor=vec4(c*o,o);}');
+  gl.linkProgram(prog); gl.useProgram(prog);
+  for (const [name, size] of [['p', 2], ['t', 2], ['a', 1]]) {
+    const loc = gl.getAttribLocation(prog, name);
+    buffers[name] = { b: gl.createBuffer(), loc, size };
+    gl.enableVertexAttribArray(loc);
+  }
+  buffers.i = gl.createBuffer();
+  buffers.gain = gl.getUniformLocation(prog, 'g');
+}
+function put(name, data) {
+  const q = buffers[name];
+  gl.bindBuffer(gl.ARRAY_BUFFER, q.b);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+  gl.vertexAttribPointer(q.loc, q.size, gl.FLOAT, false, 0, 0);
+}
+const flat = pts => new Float32Array(pts.slice(0, 478).flatMap(p => [p.x, p.y]));
+
+// میانگین رنگ وسط صورت برای هماهنگ کردن رنگ پوست
+const probe = document.createElement('canvas'); probe.width = probe.height = 8;
+const pg = probe.getContext('2d', { willReadFrequently: true });
+function skin(img, w, h, pts) {
+  const xs = [50, 280].map(i => pts[i].x * w), ys = [10, 152].map(i => pts[i].y * h);
+  const size = Math.max(4, Math.abs(ys[1] - ys[0]) * 0.12);
+  const sum = [0, 0, 0];
+  for (const px of xs) {
+    pg.drawImage(img, px - size / 2, pts[50].y * h - size / 2, size, size, 0, 0, 8, 8);
+    const d = pg.getImageData(0, 0, 8, 8).data;
+    for (let i = 0; i < d.length; i += 4) for (let k = 0; k < 3; k++) sum[k] += d[i + k];
+  }
+  return sum.map(v => v / 128);
+}
+
+$('consent').onchange = e => { $('pick').disabled = !e.target.checked; };
+$('pick').onclick = () => $('file').click();
+$('clear').onclick = () => { source = null; points = null; };
+$('file').onchange = async e => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f) return;
+  $('msg').textContent = 'در حال آماده‌سازی فیلتر...';
+  try {
+    await loadModels();
+    const bmp = await createImageBitmap(f);
+    const k = Math.min(1, 1024 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    const found = photoFace.detect(c).faceLandmarks[0];
+    if (!found) { $('msg').textContent = 'در این عکس چهره‌ای پیدا نشد'; return; }
+    if (!buffers.i) setupGL();
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+    for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    source = { uv: flat(found), color: skin(c, c.width, c.height, found) };
+    if (facing !== 'user') { facing = 'user'; startCamera(); }
+    $('msg').textContent = 'فیلتر آماده است';
+  } catch (err) { $('msg').textContent = 'فیلتر بار نشد. اینترنت را بررسی کن. (' + err.message + ')'; }
+};
+
+function drawFace(w, h) {
+  if (video.currentTime !== lastTime) {
+    lastTime = video.currentTime;
+    const now = liveFace.detectForVideo(video, performance.now()).faceLandmarks[0];
+    // نرم کردن لرزش
+    points = now ? now.map((p, i) => points ? { x: points[i].x * .3 + p.x * .7, y: points[i].y * .3 + p.y * .7 } : p) : null;
+  }
+  if (!points) return;
+  if (layer.width !== w || layer.height !== h) { layer.width = w; layer.height = h; }
+  const live = skin(video, w, h, points);
+  gl.uniform3fv(buffers.gain, live.map((v, i) => Math.max(.65, Math.min(1.4, v / Math.max(1, source.color[i])))));
+  gl.viewport(0, 0, w, h); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  put('p', flat(points)); put('t', source.uv); put('a', alpha);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buffers.i);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+  gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_SHORT, 0);
+  ctx.drawImage(layer, 0, 0);
+}
+
+function frame() {
+  requestAnimationFrame(frame);
+  const w = video.videoWidth, h = video.videoHeight;
+  if (!stream || !w) return;
+  if (view.width !== w || view.height !== h) { view.width = w; view.height = h; }
+  ctx.save();
+  if (facing === 'user') { ctx.translate(w, 0); ctx.scale(-1, 1); }
+  ctx.drawImage(video, 0, 0);
+  if (source) { try { drawFace(w, h); } catch (e) { source = null; $('msg').textContent = 'خطای فیلتر: ' + e.message; } }
+  ctx.restore();
+  if (source) {
+    ctx.font = `bold ${Math.round(h / 28)}px sans-serif`; ctx.textAlign = 'center';
+    ctx.fillStyle = '#fff'; ctx.strokeStyle = '#000'; ctx.lineWidth = 4;
+    ctx.strokeText('🎭 فیلتر چهره', w / 2, h * .74); ctx.fillText('🎭 فیلتر چهره', w / 2, h * .74);
+  }
+}
+frame();
 
 // جابه‌جایی طبیعی گوشی با کمی چرخش
 const phone = $('phone'), grip = $('grip');
