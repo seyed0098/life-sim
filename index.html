@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Life Sim Phone</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{height:100vh;height:100dvh;overflow:hidden;background:linear-gradient(#2b3a67,#111);font-family:sans-serif;color:#fff}
+  #phone{position:absolute;left:50%;top:50%;width:min(80vw,46vh);aspect-ratio:9/18;background:#000;border:8px solid #222;border-radius:36px;overflow:hidden;box-shadow:0 20px 50px #000;touch-action:none}
+  .screen{position:absolute;inset:0;display:none;flex-direction:column}
+  .screen.on{display:flex}
+  #grip{position:absolute;top:0;left:0;right:0;height:34px;z-index:5;cursor:grab;text-align:center;line-height:30px;background:#0008;font-size:12px}
+  #home{background:linear-gradient(160deg,#6a5acd,#ff7e5f);align-items:center;justify-content:center}
+  button{border:0;border-radius:16px;padding:12px 16px;font-size:16px;background:#fff;color:#111}
+  #openCam{width:90px;height:90px;font-size:44px;border-radius:24px}
+  video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+  video.mirror{transform:scaleX(-1)}
+  #bar{position:absolute;bottom:12px;left:0;right:0;display:flex;justify-content:space-around;align-items:center}
+  #shot{width:70px;height:70px;border-radius:50%;border:6px solid #bbb}
+  #msg{position:absolute;top:44px;left:8px;right:8px;text-align:center;font-size:13px;text-shadow:0 0 4px #000}
+  #thumb{position:absolute;bottom:100px;left:10px;width:70px;display:none;border:2px solid #fff;border-radius:8px}
+</style>
+</head>
+<body>
+<div id="phone">
+  <div id="grip">☰ برای جابه‌جایی گوشی بکش</div>
+  <div id="home" class="screen on">
+    <button id="openCam" aria-label="دوربین">📷</button>
+    <p style="margin-top:10px">دوربین</p>
+  </div>
+  <div id="camera" class="screen">
+    <video id="video" autoplay playsinline muted></video>
+    <p id="msg"></p>
+    <a id="thumbLink" download="photo.jpg"><img id="thumb" alt="ذخیره عکس"></a>
+    <div id="bar">
+      <button id="back">خانه</button>
+      <button id="shot" aria-label="عکس"></button>
+      <button id="flip">🔄</button>
+    </div>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video');
+let stream = null, facing = 'environment', request = 0;
+
+function stopCamera() {
+  request++;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  video.srcObject = null;
+}
+
+async function startCamera() {
+  stopCamera();
+  const mine = request;
+  $('msg').textContent = 'در حال باز کردن دوربین...';
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: facing, width: { ideal: 1920 }, height: { ideal: 1080 } },
+      audio: false
+    });
+    if (mine !== request) { s.getTracks().forEach(t => t.stop()); return; }
+    stream = s;
+    video.srcObject = s;
+    video.classList.toggle('mirror', facing === 'user');
+    $('msg').textContent = facing === 'user' ? 'حالت سلفی' : 'دوربین اصلی';
+  } catch (e) {
+    if (mine === request) $('msg').textContent = 'دوربین باز نشد. صفحه باید https باشد و اجازه دوربین داده شود. (' + e.name + ')';
+  }
+}
+
+function show(name) {
+  $('home').classList.toggle('on', name === 'home');
+  $('camera').classList.toggle('on', name === 'camera');
+}
+
+$('openCam').onclick = () => { show('camera'); startCamera(); };
+$('back').onclick = () => { stopCamera(); show('home'); };
+$('flip').onclick = () => { facing = facing === 'user' ? 'environment' : 'user'; startCamera(); };
+
+$('shot').onclick = () => {
+  if (!video.videoWidth) return;
+  const c = document.createElement('canvas');
+  c.width = video.videoWidth; c.height = video.videoHeight;
+  const g = c.getContext('2d');
+  if (facing === 'user') { g.translate(c.width, 0); g.scale(-1, 1); }
+  g.drawImage(video, 0, 0);
+  const url = c.toDataURL('image/jpeg', 0.92);
+  $('thumb').src = url; $('thumb').style.display = 'block';
+  $('thumbLink').href = url;
+  $('msg').textContent = 'برای ذخیره، روی عکس کوچک بزن';
+};
+
+// جابه‌جایی طبیعی گوشی با کمی چرخش
+const phone = $('phone'), grip = $('grip');
+let x = 0, y = 0, start = null;
+function place(tilt) { phone.style.transform = `translate(calc(-50% + ${x}px), calc(-50% + ${y}px)) rotate(${tilt}deg)`; }
+place(0);
+grip.onpointerdown = e => { start = { px: e.clientX - x, py: e.clientY - y, last: e.clientX }; grip.setPointerCapture(e.pointerId); };
+grip.onpointermove = e => {
+  if (!start) return;
+  x = e.clientX - start.px; y = e.clientY - start.py;
+  x = Math.max(-innerWidth / 2, Math.min(innerWidth / 2, x));
+  y = Math.max(-innerHeight / 4, Math.min(innerHeight / 2, y));
+  const tilt = Math.max(-12, Math.min(12, (e.clientX - start.last) * 1.5));
+  start.last = e.clientX;
+  phone.style.transition = 'none'; place(tilt);
+};
+grip.onpointerup = grip.onpointercancel = () => { start = null; phone.style.transition = 'transform .25s'; place(0); };
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopCamera();
+  else if ($('camera').classList.contains('on')) startCamera();
+});
+</script>
+</body>
+</html>
